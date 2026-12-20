@@ -59,15 +59,20 @@ import {
   buildProxyDownloadUrl,
   formatBytes,
   parseStoreInput,
+  resolveLocalEngineOrigin,
+  sanitizeFileName,
   sanitizePackageUrl,
 } from './utils/urlSanitizer';
 import {
-  formatApiFailureMessage,
+  buildPowerShellFe3Script,
+  fetchProductDirectFromBrowser,
   safeReadJson,
+  searchCachedCatalogOffline,
   searchMicrosoftStoreClientFallback,
 } from './utils/clientStoreFallback';
 
 const PRESET_APPS = [
+  { label: 'VS Code', id: 'XP9KHM4BK9FZ7Q' },
   { label: 'Spotify', id: '9NCBCSZSJRSB' },
   { label: 'Windows Terminal', id: '9N0DX20HK701' },
   { label: 'Calculator', id: '9WZDNCRFHVN5' },
@@ -203,6 +208,12 @@ export default function App() {
   const [offlineMode, setOfflineMode] = useState(
     () => localStorage.getItem('sideload.offlineMode') === '1'
   );
+  const [offlineOnly, setOfflineOnly] = useState(
+    () => localStorage.getItem('sideload.offlineOnly') === '1'
+  );
+  const [localEngineUrl, setLocalEngineUrl] = useState(
+    () => localStorage.getItem('sideload.localEngineUrl') || ''
+  );
   const [autoDownload, setAutoDownload] = useState(
     () => localStorage.getItem('sideload.autoDownload') === '1'
   );
@@ -264,6 +275,35 @@ export default function App() {
     }
   };
 
+  const handleToggleOfflineOnly = useCallback(
+    (next: boolean) => {
+      setOfflineOnly(next);
+      localStorage.setItem('sideload.offlineOnly', next ? '1' : '0');
+      addToast(
+        'info',
+        next
+          ? 'Offline-Only Mode enabled — using local IndexedDB cache and vault only.'
+          : 'Online Direct Browser Mode enabled (zero Vercel API calls).'
+      );
+    },
+    [addToast]
+  );
+
+  const handleSaveLocalEngineUrl = useCallback(
+    (url: string) => {
+      const cleaned = url.trim().replace(/\/+$/, '');
+      setLocalEngineUrl(cleaned);
+      if (cleaned) {
+        localStorage.setItem('sideload.localEngineUrl', cleaned);
+        addToast('success', `Saved local companion server: ${cleaned}`);
+      } else {
+        localStorage.removeItem('sideload.localEngineUrl');
+        addToast('info', 'Cleared custom companion — running in zero-API direct browser mode.');
+      }
+    },
+    [addToast]
+  );
+
   const handleFetchPackages = useCallback(
     async (rawTarget: string, displayTitle: string | null = null, overrideRing?: StoreRing) => {
       unlockAudio();
@@ -274,65 +314,89 @@ export default function App() {
       setLookupTargetName(displayTitle);
 
       try {
-        if (!navigator.onLine) {
-          // Serve from offline IndexedDB cache if available
-          const cached = cachedProducts.find(
+        const normalizedTarget = rawTarget.trim();
+        const findCached = () =>
+          cachedProducts.find(
             (c) =>
-              c.productId.toUpperCase() === rawTarget.trim().toUpperCase() ||
-              c.title.toLowerCase().includes(rawTarget.trim().toLowerCase())
+              c.productId.toUpperCase() === normalizedTarget.toUpperCase() ||
+              c.title.toLowerCase().includes(normalizedTarget.toLowerCase()) ||
+              (c.packageFamilyName &&
+                c.packageFamilyName.toLowerCase() === normalizedTarget.toLowerCase())
           );
+
+        if (!navigator.onLine || offlineOnly) {
+          const cached = findCached();
           if (cached) {
-            setProductData(cached);
+            setProductData({ ...cached, sourceMode: 'offline-cache' });
             setLookupStatus('success');
             setTypeFilter('All');
             setArchFilter('All');
             addToast('info', `Loaded ${cached.title} from offline IndexedDB cache.`);
             return;
           }
-          throw new Error('You are currently offline and this app is not in your local cache.');
-        }
-
-        const res = await fetch(
-          `/api/packages?input=${encodeURIComponent(rawTarget)}&ring=${encodeURIComponent(targetRing)}`
-        );
-        const parsedRes = await safeReadJson<ProductPackageResponse & { error?: string }>(res);
-        if (!parsedRes.isJson || !parsedRes.data) {
           throw new Error(
-            formatApiFailureMessage(res, parsedRes.rawText, 'Package lookup failed')
+            offlineOnly
+              ? 'Offline-Only Mode is enabled and this app is not in your local IndexedDB cache yet.'
+              : 'You are currently offline and this app is not in your local cache.'
           );
         }
-        const json = parsedRes.data;
-        if (!res.ok) {
-          throw new Error(json.error || `Lookup failed (HTTP ${res.status})`);
-        }
-        if (!Array.isArray(json.files)) {
-          throw new Error(json.error || 'Invalid package list returned from server.');
+
+        let resolved: ProductPackageResponse | null = null;
+        const localOrigin = resolveLocalEngineOrigin();
+
+        // Only call local Express FE3 engine when running on localhost/container or user-configured local companion (NEVER Vercel API!)
+        if (localOrigin !== null) {
+          try {
+            const res = await fetch(
+              `${localOrigin}/api/packages?input=${encodeURIComponent(
+                normalizedTarget
+              )}&ring=${encodeURIComponent(targetRing)}`
+            );
+            const parsedRes = await safeReadJson<ProductPackageResponse & { error?: string }>(res);
+            if (res.ok && parsedRes.isJson && parsedRes.data && Array.isArray(parsedRes.data.files)) {
+              resolved = { ...parsedRes.data, sourceMode: 'local-engine' };
+            }
+          } catch {
+            // Fall through cleanly to direct browser lookup
+          }
         }
 
-        setProductData(json);
+        // Pure client-side direct Microsoft DisplayCatalog + StoreEdgeFD resolution (ZERO Vercel/backend API calls!)
+        if (!resolved) {
+          resolved = await fetchProductDirectFromBrowser(normalizedTarget, targetRing);
+        }
+
+        setProductData(resolved);
         setLookupStatus('success');
         setTypeFilter('All');
         setArchFilter('All');
 
         // Persist in IndexedDB catalog cache for offline access
-        await saveCatalogEntry(json);
+        await saveCatalogEntry(resolved);
         void refreshCatalogCache();
 
-        addToast(
-          'success',
-          `Found ${json.files.length} package${json.files.length === 1 ? '' : 's'} for ${json.title}`
-        );
+        if (resolved.files.length > 0) {
+          addToast(
+            'success',
+            `Found ${resolved.files.length} package${resolved.files.length === 1 ? '' : 's'} for ${resolved.title}`
+          );
+        } else {
+          addToast(
+            'info',
+            `Resolved ${resolved.title} directly in browser — use the local PowerShell FE3 script below to download UWP bundles without any server.`
+          );
+        }
 
-        if (autoDownload && json.files.length > 0) {
-          const latest = json.files[0];
+        if (autoDownload && resolved.files.length > 0) {
+          const latest = resolved.files[0];
           window.setTimeout(() => {
             addToast('info', `Auto-downloading latest bundle: ${latest.fileName}`);
             void transferMgr.enqueuePackage(
               latest,
               {
-                productId: json.productId,
-                appTitle: json.title,
-                iconUrl: json.iconUrl,
+                productId: resolved.productId,
+                appTitle: resolved.title,
+                iconUrl: resolved.iconUrl,
               },
               transferMode
             );
@@ -348,6 +412,7 @@ export default function App() {
       addToast,
       autoDownload,
       cachedProducts,
+      offlineOnly,
       refreshCatalogCache,
       ring,
       transferMgr,
@@ -355,11 +420,11 @@ export default function App() {
     ]
   );
 
-  // Live debounced search for plain app names
+  // Live debounced search for plain app names (100% direct browser CORS or offline IndexedDB — ZERO Vercel API calls!)
   useEffect(() => {
     const trimmed = queryInput.trim();
     const looksLikeUrlOrId =
-      /^[0-9][A-Z0-9]{11,13}$/i.test(trimmed) ||
+      /^(?:[0-9][A-Z0-9]{11,13}|XP[A-Z0-9]{12})$/i.test(trimmed) ||
       /^https?:\/\//i.test(trimmed) ||
       /microsoft\.com/i.test(trimmed) ||
       /^(?:ms-(?:windows-)?store|web\+msstore):/i.test(trimmed);
@@ -370,8 +435,8 @@ export default function App() {
       return;
     }
 
-    if (!navigator.onLine) {
-      setSearchResults(null);
+    if (!navigator.onLine || offlineOnly) {
+      setSearchResults(searchCachedCatalogOffline(trimmed, cachedProducts));
       setIsSearching(false);
       return;
     }
@@ -380,36 +445,29 @@ export default function App() {
     setIsSearching(true);
     const timer = window.setTimeout(async () => {
       try {
-        const res = await fetch(`/api/search?q=${encodeURIComponent(trimmed)}`);
-        const parsedRes = await safeReadJson<{ results?: StoreSearchResult[] }>(res);
-        if (res.ok && parsedRes.isJson && Array.isArray(parsedRes.data?.results)) {
-          if (!cancelled) {
-            setSearchResults(parsedRes.data.results);
-          }
-          return;
-        }
-        const fallbackResults = await searchMicrosoftStoreClientFallback(trimmed);
+        const directResults = await searchMicrosoftStoreClientFallback(trimmed);
         if (!cancelled) {
-          setSearchResults(fallbackResults);
+          setSearchResults(
+            directResults.length > 0
+              ? directResults
+              : searchCachedCatalogOffline(trimmed, cachedProducts)
+          );
         }
       } catch {
-        try {
-          const fallbackResults = await searchMicrosoftStoreClientFallback(trimmed);
-          if (!cancelled) setSearchResults(fallbackResults);
-        } catch {
-          if (!cancelled) setSearchResults([]);
+        if (!cancelled) {
+          setSearchResults(searchCachedCatalogOffline(trimmed, cachedProducts));
         }
       } finally {
         if (!cancelled) setIsSearching(false);
       }
-    }, 320);
+    }, 300);
 
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
       setIsSearching(false);
     };
-  }, [queryInput, lookupStatus]);
+  }, [cachedProducts, lookupStatus, offlineOnly, queryInput]);
 
   // Handle incoming protocol / query parameters (?link=, ?productId=, ?query=, ?tab=)
   useEffect(() => {
@@ -452,28 +510,26 @@ export default function App() {
       setProductData(null);
       setLookupStatus('idle');
       setLookupError(null);
+      if (!navigator.onLine || offlineOnly) {
+        setSearchResults(searchCachedCatalogOffline(parsed.query, cachedProducts));
+        setIsSearching(false);
+        return;
+      }
       setIsSearching(true);
       try {
-        const res = await fetch(`/api/search?q=${encodeURIComponent(parsed.query)}`);
-        const parsedRes = await safeReadJson<{ results?: StoreSearchResult[] }>(res);
-        if (res.ok && parsedRes.isJson && Array.isArray(parsedRes.data?.results)) {
-          setSearchResults(parsedRes.data.results);
-        } else {
-          const fallbackResults = await searchMicrosoftStoreClientFallback(parsed.query);
-          setSearchResults(fallbackResults);
-        }
+        const directResults = await searchMicrosoftStoreClientFallback(parsed.query);
+        setSearchResults(
+          directResults.length > 0
+            ? directResults
+            : searchCachedCatalogOffline(parsed.query, cachedProducts)
+        );
       } catch {
-        try {
-          const fallbackResults = await searchMicrosoftStoreClientFallback(parsed.query);
-          setSearchResults(fallbackResults);
-        } catch {
-          setSearchResults([]);
-        }
+        setSearchResults(searchCachedCatalogOffline(parsed.query, cachedProducts));
       } finally {
         setIsSearching(false);
       }
     }
-  }, [addToast, handleFetchPackages, queryInput]);
+  }, [addToast, cachedProducts, handleFetchPackages, offlineOnly, queryInput]);
 
   const handleSubmitLookup = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -561,17 +617,17 @@ export default function App() {
   }, [bookmarkletOpen, executeLookup, feedbackOpen, shortcutsOpen]);
 
   const handleCopySanitizedLink = async (file: PackageFile) => {
-    const sanitized = sanitizePackageUrl(file.url);
+    const sanitized = sanitizePackageUrl(file.url, { allowOfficialInstallerHost: true });
     if (!sanitized.ok) {
       addToast('error', `Cannot copy invalid link: ${sanitized.error}`);
       return;
     }
-    const proxyAbsolute = `${window.location.origin}${buildProxyDownloadUrl(
-      sanitized.url,
-      file.fileName
-    )}`;
+    const targetLink =
+      resolveLocalEngineOrigin() === null
+        ? sanitized.url
+        : `${window.location.origin}${buildProxyDownloadUrl(sanitized.url, file.fileName)}`;
     try {
-      await navigator.clipboard.writeText(proxyAbsolute);
+      await navigator.clipboard.writeText(targetLink);
       setCopiedId(file.id);
       window.setTimeout(() => setCopiedId(null), 1600);
       addToast('success', 'Sanitized direct download link copied.');
@@ -751,7 +807,13 @@ export default function App() {
               MS Store Direct Package Downloader
             </span>
             <span aria-hidden="true">·</span>
-            <span>{isOnline ? 'Online' : 'Offline Mode'}</span>
+            <span>
+              {offlineOnly
+                ? 'Offline-Only Mode'
+                : isOnline
+                  ? 'Direct Browser Mode'
+                  : 'Offline Mode'}
+            </span>
             {transferMgr.isPersistentGranted && (
               <>
                 <span aria-hidden="true">·</span>
@@ -1383,13 +1445,107 @@ export default function App() {
 
                 {/* Grouped App Packages */}
                 {groupedPackages.length === 0 ? (
-                  <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 text-center">
-                    <p className="text-sm font-semibold text-slate-900 dark:text-white">
-                      {productData.files.length === 0
-                        ? 'No MSIX or APPX packages were returned for this app'
-                        : 'No packages match the selected filters'}
-                    </p>
-                  </section>
+                  productData.files.length === 0 ? (
+                    <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6">
+                      <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+                        <div className="space-y-1.5">
+                          <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+                            Zero-Server Local FE3 Downloader (No Vercel API Required)
+                          </h3>
+                          <p className="max-w-2xl text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+                            Metadata for <strong className="text-slate-900 dark:text-white">{productData.title}</strong> was fetched directly in your browser from Microsoft DisplayCatalog &amp; StoreEdgeFD with zero backend calls. Because Microsoft&apos;s UWP FE3 SOAP server blocks browser CORS, download or copy this self-contained PowerShell script to fetch and SHA-256 verify the MSIX/APPX bundles directly on your Windows PC.
+                          </p>
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1 font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                            <span>ProductId: {productData.productId}</span>
+                            {productData.packageFamilyName && (
+                              <span>PFN: {productData.packageFamilyName}</span>
+                            )}
+                            {productData.wuCategoryId && (
+                              <span>WuCategoryId: {productData.wuCategoryId}</span>
+                            )}
+                            {productData.supportedArchitectures &&
+                              productData.supportedArchitectures.length > 0 && (
+                                <span>
+                                  Arch: {productData.supportedArchitectures.join(', ')}
+                                </span>
+                              )}
+                          </div>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const script = buildPowerShellFe3Script(productData);
+                              const blob = new Blob([script], {
+                                type: 'text/plain;charset=utf-8',
+                              });
+                              const url = URL.createObjectURL(blob);
+                              const a = document.createElement('a');
+                              a.href = url;
+                              a.download = sanitizeFileName(
+                                `download_${productData.productId}.ps1`,
+                                'download_packages.ps1'
+                              );
+                              document.body.appendChild(a);
+                              a.click();
+                              a.remove();
+                              window.setTimeout(() => URL.revokeObjectURL(url), 10000);
+                              addToast(
+                                'success',
+                                `Downloaded zero-server PowerShell script for ${productData.title}.`
+                              );
+                            }}
+                            className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#4453E0] px-3.5 text-xs font-semibold text-white hover:bg-[#3846C9] whitespace-nowrap shrink-0"
+                          >
+                            <Download className="size-3.5" />
+                            Download .ps1 Script
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              try {
+                                await navigator.clipboard.writeText(
+                                  buildPowerShellFe3Script(productData)
+                                );
+                                addToast(
+                                  'success',
+                                  'Copied local PowerShell FE3 downloader script to clipboard.'
+                                );
+                              } catch {
+                                addToast('error', 'Clipboard copy failed.');
+                              }
+                            }}
+                            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+                          >
+                            <Copy className="size-3.5" />
+                            Copy Script
+                          </button>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const cmd = `winget download --id ${productData.productId} --source msstore`;
+                              try {
+                                await navigator.clipboard.writeText(cmd);
+                                addToast('success', `Copied: ${cmd}`);
+                              } catch {
+                                addToast('error', 'Clipboard copy failed.');
+                              }
+                            }}
+                            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+                          >
+                            <Terminal className="size-3.5" />
+                            Copy winget
+                          </button>
+                        </div>
+                      </div>
+                    </section>
+                  ) : (
+                    <section className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-8 text-center">
+                      <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                        No packages match the selected filters
+                      </p>
+                    </section>
+                  )
                 ) : (
                   <section className="divide-y divide-slate-200 dark:divide-slate-800 overflow-hidden rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
                     {groupedPackages.map(({ version, files }, groupIdx) => {
@@ -1661,6 +1817,13 @@ export default function App() {
           <OfflineCachePanel
             cachedProducts={cachedProducts}
             completedTransfers={completedTransfers}
+            offlineOnly={offlineOnly}
+            onToggleOfflineOnly={handleToggleOfflineOnly}
+            localEngineUrl={localEngineUrl}
+            onSaveLocalEngineUrl={handleSaveLocalEngineUrl}
+            onImportLocalPackage={async (file, expectedHash) => {
+              await transferMgr.importLocalPackageFile(file, expectedHash);
+            }}
             onLoadProduct={(prod) => {
               setProductData(prod);
               setLookupStatus('success');

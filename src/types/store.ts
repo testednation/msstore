@@ -26,7 +26,7 @@ export interface PackageFile {
   rawUrl: string;
   url: string;
   proxyUrl: string;
-  type: Exclude<PackageTypeFilter, 'All'> | 'Encrypted' | 'Package';
+  type: Exclude<PackageTypeFilter, 'All'> | 'Encrypted' | 'Installer' | 'Package';
   arch: 'x64' | 'arm64' | 'x86' | 'arm' | 'neutral' | 'any';
   version: string | null;
   sizeBytes: number;
@@ -46,6 +46,9 @@ export interface ProductPackageResponse {
   iconUrl: string | null;
   description: string | null;
   packageFamilyName: string | null;
+  wuCategoryId?: string | null;
+  supportedArchitectures?: string[];
+  sourceMode?: 'direct-browser' | 'local-engine' | 'offline-cache';
   ring: StoreRing;
   fetchedAt: number;
   files: PackageFile[];

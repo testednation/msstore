@@ -673,6 +673,8 @@ export async function fetchProductPackages(
     iconUrl: meta.iconUrl,
     description: meta.description,
     packageFamilyName: meta.packageFamilyName,
+    wuCategoryId: meta.wuCategoryId,
+    sourceMode: 'local-engine',
     ring,
     fetchedAt: Date.now(),
     files,

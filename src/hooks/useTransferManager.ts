@@ -33,6 +33,7 @@ import {
 } from '../utils/queueDb';
 import {
   buildProxyDownloadUrl,
+  resolveLocalEngineOrigin,
   sanitizeFileName,
   sanitizePackageUrl,
 } from '../utils/urlSanitizer';
@@ -84,12 +85,15 @@ function triggerBlobDownload(blob: Blob, fileName: string) {
 }
 
 export function triggerDirectSanitizedDownload(rawUrl: string, fileName: string): boolean {
-  const sanitized = sanitizePackageUrl(rawUrl);
+  const sanitized = sanitizePackageUrl(rawUrl, { allowOfficialInstallerHost: true });
   if (!sanitized.ok) return false;
-  const proxyUrl = buildProxyDownloadUrl(sanitized.url, fileName);
+  const downloadUrl = buildProxyDownloadUrl(sanitized.url, fileName);
   const a = document.createElement('a');
-  a.href = proxyUrl;
+  a.href = downloadUrl;
   a.download = sanitizeFileName(fileName);
+  if (downloadUrl === sanitized.url) {
+    a.rel = 'noopener noreferrer';
+  }
   a.style.display = 'none';
   document.body.appendChild(a);
   a.click();
@@ -296,7 +300,9 @@ export function useTransferManager(options: {
       upsertTransferState(current);
 
       try {
-        const sanitized = sanitizePackageUrl(current.sanitizedUrl || current.rawUrl);
+        const sanitized = sanitizePackageUrl(current.sanitizedUrl || current.rawUrl, {
+          allowOfficialInstallerHost: true,
+        });
         if (!sanitized.ok) {
           throw new Error(`Invalid URL: ${sanitized.error}`);
         }
@@ -306,13 +312,17 @@ export function useTransferManager(options: {
         // Determine total size if unknown
         let totalSize = current.sizeBytes;
         if (!totalSize || totalSize <= 0) {
-          const headRes = await fetch(proxyUrl, {
-            method: 'HEAD',
-            signal: controller.signal,
-          });
-          if (headRes.ok) {
-            const len = Number(headRes.headers.get('content-length') || '0');
-            if (len > 0) totalSize = len;
+          try {
+            const headRes = await fetch(proxyUrl, {
+              method: 'HEAD',
+              signal: controller.signal,
+            });
+            if (headRes.ok) {
+              const len = Number(headRes.headers.get('content-length') || '0');
+              if (len > 0) totalSize = len;
+            }
+          } catch {
+            // Direct cross-origin HEAD may be blocked by CORS; handled below
           }
         }
 
@@ -574,6 +584,39 @@ export function useTransferManager(options: {
         }
         const message = err instanceof Error ? err.message : 'Download interrupted';
         const latest = transfersRef.current.find((t) => t.id === current.id) || current;
+
+        // In zero-API direct browser mode, if browser CORS blocks fetch(), hand off directly to native sanitized browser download
+        const isCorsFetchError =
+          resolveLocalEngineOrigin() === null &&
+          navigator.onLine &&
+          (/failed to fetch|networkerror|load failed|cors/i.test(message) ||
+            err instanceof TypeError);
+
+        if (isCorsFetchError && latest.bytesDownloaded === 0) {
+          const handedOff = triggerDirectSanitizedDownload(
+            latest.sanitizedUrl || latest.rawUrl,
+            latest.fileName
+          );
+          if (handedOff) {
+            const handedOffItem: TransferItem = {
+              ...latest,
+              status: 'paused',
+              mode: 'native',
+              speedBps: 0,
+              etaSeconds: null,
+              error:
+                'Handed off directly to browser download (zero-server mode). Import the downloaded file in Offline Cache to verify SHA-256 offline.',
+              updatedAt: Date.now(),
+            };
+            upsertTransferState(handedOffItem);
+            onToastRef.current?.(
+              'info',
+              `Started direct browser download for ${latest.fileName} (zero-server mode).`
+            );
+            return;
+          }
+        }
+
         const failed: TransferItem = {
           ...latest,
           status: navigator.onLine ? 'error' : 'interrupted',
@@ -732,7 +775,7 @@ export function useTransferManager(options: {
     ) => {
       unlockAudio();
 
-      const sanitized = sanitizePackageUrl(file.url);
+      const sanitized = sanitizePackageUrl(file.url, { allowOfficialInstallerHost: true });
       if (!sanitized.ok) {
         onToastRef.current?.('error', `Blocked invalid URL: ${sanitized.error}`);
         return;
@@ -1601,6 +1644,106 @@ export function useTransferManager(options: {
     [refreshStorageEstimate]
   );
 
+  const importLocalPackageFile = useCallback(
+    async (file: File, expectedSha256Raw?: string | null) => {
+      const now = Date.now();
+      const safeName = sanitizeFileName(file.name, 'package.msixbundle');
+      const id = `local-${now}-${Math.random().toString(36).slice(2, 8)}`;
+      const expected = normalizeSha256(expectedSha256Raw ?? null);
+
+      const lower = safeName.toLowerCase();
+      const detectedType = lower.endsWith('.msixbundle')
+        ? 'MSIX Bundle'
+        : lower.endsWith('.appxbundle')
+          ? 'APPX Bundle'
+          : lower.endsWith('.msix')
+            ? 'MSIX'
+            : lower.endsWith('.appx')
+              ? 'APPX'
+              : 'Package';
+
+      const initialItem: TransferItem = {
+        id,
+        productId: 'LOCAL',
+        appTitle: safeName.replace(/\.[^.]+$/, ''),
+        iconUrl: null,
+        fileName: safeName,
+        sanitizedUrl: '',
+        rawUrl: '',
+        type: detectedType,
+        arch: /_arm64[_.]/.test(lower)
+          ? 'arm64'
+          : /_x64[_.]/.test(lower)
+            ? 'x64'
+            : /_x86[_.]/.test(lower)
+              ? 'x86'
+              : 'any',
+        version: safeName.match(/_(\d+\.\d+\.\d+\.\d+)_/)?.[1] ?? null,
+        sizeBytes: file.size,
+        bytesDownloaded: file.size,
+        status: 'completed',
+        mode: 'resumable',
+        speedBps: 0,
+        etaSeconds: 0,
+        error: null,
+        bgFetchId: null,
+        expectedSha256: expected,
+        computedSha256: null,
+        verificationStatus: 'verifying',
+        verifiedAt: null,
+        verificationError: null,
+        createdAt: now,
+        updatedAt: now,
+        completedAt: now,
+      };
+      upsertTransferState(initialItem);
+
+      try {
+        let offset = 0;
+        let chunkIndex = 0;
+        while (offset < file.size) {
+          const end = Math.min(offset + CHUNK_SIZE, file.size);
+          const sliceBuf = await file.slice(offset, end).arrayBuffer();
+          await saveChunk({
+            id: `${id}:${chunkIndex}`,
+            transferId: id,
+            index: chunkIndex,
+            offset,
+            size: sliceBuf.byteLength,
+            data: sliceBuf,
+          });
+          offset = end;
+          chunkIndex++;
+        }
+
+        const verified = await verifyTransferChunks(initialItem, expected);
+        void refreshStorageEstimate();
+        onToastRef.current?.(
+          verified.verificationStatus === 'mismatch' ? 'error' : 'success',
+          verified.verificationStatus === 'verified'
+            ? `Stored ${safeName} offline — SHA-256 verified!`
+            : verified.verificationStatus === 'mismatch'
+              ? `Stored ${safeName} offline — SHA-256 mismatch detected!`
+              : `Stored ${safeName} in Offline Vault (SHA-256 computed).`
+        );
+        return verified;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to store local package';
+        upsertTransferState({
+          ...initialItem,
+          status: 'error',
+          verificationStatus: 'error',
+          verificationError: msg,
+          error: msg,
+          updatedAt: Date.now(),
+        });
+        onToastRef.current?.('error', msg);
+        return null;
+      }
+    },
+    [refreshStorageEstimate, upsertTransferState, verifyTransferChunks]
+  );
+
   return {
     transfers,
     holdQueue,
@@ -1629,5 +1772,6 @@ export function useTransferManager(options: {
     exportQueueJson,
     copyQueueJson,
     importQueueJson,
+    importLocalPackageFile,
   };
 }

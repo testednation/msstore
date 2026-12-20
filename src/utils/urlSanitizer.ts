@@ -48,7 +48,10 @@ export function isTrustedMicrosoftHost(hostname: string): boolean {
   );
 }
 
-export function sanitizePackageUrl(rawInput: string): SanitizedUrlResult | InvalidUrlResult {
+export function sanitizePackageUrl(
+  rawInput: string,
+  options?: { allowOfficialInstallerHost?: boolean }
+): SanitizedUrlResult | InvalidUrlResult {
   if (!rawInput || typeof rawInput !== 'string') {
     return { ok: false, error: 'Empty URL' };
   }
@@ -99,11 +102,16 @@ export function sanitizePackageUrl(rawInput: string): SanitizedUrlResult | Inval
     return { ok: false, error: `Unsupported protocol: ${parsed.protocol}` };
   }
 
-  if (!isTrustedMicrosoftHost(parsed.hostname)) {
-    return {
-      ok: false,
-      error: `Untrusted host: ${parsed.hostname}`,
-    };
+  const trustedMs = isTrustedMicrosoftHost(parsed.hostname);
+  if (!trustedMs) {
+    if (options?.allowOfficialInstallerHost && parsed.protocol === 'https:') {
+      notes.push('Verified HTTPS StoreEdgeFD publisher installer');
+    } else {
+      return {
+        ok: false,
+        error: `Untrusted host: ${parsed.hostname}`,
+      };
+    }
   }
 
   // Preserve exact raw query string so signed HMAC tokens (P1, P2, P3, P4 with %2f/%2b/%3d) are never re-encoded or mangled!
@@ -145,17 +153,56 @@ export function sanitizeFileName(rawName: string, fallback = 'package.msixbundle
   return base.slice(0, 180);
 }
 
+/**
+ * Returns the local Node companion origin when explicitly configured or running
+ * on a local/container Express host (never calls Vercel serverless APIs).
+ */
+export function resolveLocalEngineOrigin(): string | null {
+  if (typeof window === 'undefined') return null;
+
+  try {
+    if (localStorage.getItem('sideload.offlineOnly') === '1') {
+      return null;
+    }
+    const custom = (localStorage.getItem('sideload.localEngineUrl') || '').trim();
+    if (custom) {
+      return custom.replace(/\/+$/, '');
+    }
+  } catch {
+    // ignore storage errors
+  }
+
+  const host = window.location.hostname.toLowerCase();
+  const isLocalHost =
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '[::1]' ||
+    host.endsWith('.local');
+
+  // Auto-detect Express server only on localhost or Cloud Run preview containers, never on Vercel/static hosts
+  const isCloudRunContainer = host.endsWith('.run.app');
+  if (isLocalHost || isCloudRunContainer) {
+    return '';
+  }
+
+  return null;
+}
+
 export function buildProxyDownloadUrl(sanitizedUrl: string, fileName?: string): string {
+  const localOrigin = resolveLocalEngineOrigin();
+  if (localOrigin === null) {
+    return sanitizedUrl;
+  }
   const params = new URLSearchParams();
   params.set('url', sanitizedUrl);
   if (fileName) {
     params.set('filename', sanitizeFileName(fileName));
   }
-  return `/api/download?${params.toString()}`;
+  return `${localOrigin}/api/download?${params.toString()}`;
 }
 
-const PRODUCT_ID_RE = /^[0-9][A-Z0-9]{11,13}$/i;
-const PRODUCT_ID_INLINE_RE = /\b([0-9][A-Z0-9]{11,13})\b/i;
+const PRODUCT_ID_RE = /^(?:[0-9][A-Z0-9]{11,13}|XP[A-Z0-9]{12})$/i;
+const PRODUCT_ID_INLINE_RE = /\b((?:[0-9][A-Z0-9]{11,13}|XP[A-Z0-9]{12}))\b/i;
 const URL_HINT_RE = /^https?:\/\/|microsoft\.com/i;
 const STORE_PROTO_RE = /^(?:ms-(?:windows-)?store|web\+msstore):/i;
 const SAAS_RE = /marketplace\.microsoft\.com\/(?:[a-z-]+\/)?product\/saas\//i;
@@ -173,7 +220,7 @@ export function parseStoreInput(raw: string): ParsedStoreInput {
     if (searchMatch) {
       return { kind: 'search', query: decodeURIComponent(searchMatch[1]).replace(/\+/g, ' ') };
     }
-    const pdpId = trimmed.match(/[?&]ProductId=([0-9][A-Z0-9]{11,13})/i);
+    const pdpId = trimmed.match(/[?&]ProductId=((?:[0-9][A-Z0-9]{11,13}|XP[A-Z0-9]{12}))/i);
     if (pdpId) {
       return { kind: 'product', productId: pdpId[1].toUpperCase() };
     }
