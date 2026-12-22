@@ -427,7 +427,7 @@ export default function App() {
       /^(?:[0-9][A-Z0-9]{11,13}|XP[A-Z0-9]{12})$/i.test(trimmed) ||
       /^https?:\/\//i.test(trimmed) ||
       /microsoft\.com/i.test(trimmed) ||
-      /^(?:ms-(?:windows-)?store|web\+msstore):/i.test(trimmed);
+      /^(?:web\+ms-(?:windows-)?store2?|web\+msstore|ms-(?:windows-)?store2?):/i.test(trimmed);
 
     if (trimmed.length < 2 || looksLikeUrlOrId || lookupStatus === 'loading') {
       setSearchResults(null);
@@ -469,29 +469,75 @@ export default function App() {
     };
   }, [cachedProducts, lookupStatus, offlineOnly, queryInput]);
 
-  // Handle incoming protocol / query parameters (?link=, ?productId=, ?query=, ?tab=)
+  const handleIncomingAppUrl = useCallback(
+    (rawSearch: string) => {
+      if (!rawSearch) return;
+      const params = new URLSearchParams(rawSearch);
+      const tabParam = params.get('tab');
+      if (tabParam === 'transfers' || tabParam === 'protocol' || tabParam === 'offline') {
+        setActiveTab(tabParam);
+      }
+
+      // Support raw unencoded & inside ?link=ms-windows-store://pdp/?ProductId=...&mode=mini
+      let incoming = params.get('productId') || params.get('link') || params.get('query');
+      if (rawSearch.includes('link=')) {
+        const linkIdx = rawSearch.indexOf('link=');
+        const rawRest = rawSearch.slice(linkIdx + 5);
+        if (/^(?:web\+ms|ms-(?:windows-)?store)/i.test(decodeURIComponent(rawRest.split('&')[0] || ''))) {
+          try {
+            incoming = decodeURIComponent(rawRest);
+          } catch {
+            // keep parsed param
+          }
+        }
+      }
+      if (!incoming) return;
+
+      setActiveTab('finder');
+      const parsed = parseStoreInput(incoming);
+      if (parsed.kind === 'product') {
+        setQueryInput(parsed.productId);
+        void handleFetchPackages(parsed.productId);
+      } else {
+        setProductData(null);
+        setLookupStatus('idle');
+        setQueryInput(parsed.query);
+      }
+    },
+    [handleFetchPackages]
+  );
+
+  // Handle incoming protocol / query parameters (?link=, ?productId=, ?query=, ?tab=) & PWA Launch Handler API
   useEffect(() => {
-    if (handledInitialUrlRef.current) return;
-    handledInitialUrlRef.current = true;
-
-    const params = new URLSearchParams(window.location.search);
-    const tabParam = params.get('tab');
-    if (tabParam === 'transfers' || tabParam === 'protocol' || tabParam === 'offline') {
-      setActiveTab(tabParam);
+    if (!handledInitialUrlRef.current) {
+      handledInitialUrlRef.current = true;
+      if (window.location.search) {
+        const initialSearch = window.location.search;
+        window.history.replaceState(null, '', window.location.pathname);
+        handleIncomingAppUrl(initialSearch);
+      }
     }
 
-    const incoming = params.get('productId') || params.get('link') || params.get('query');
-    if (!incoming) return;
-
-    window.history.replaceState(null, '', window.location.pathname);
-    setQueryInput(incoming);
-    const parsed = parseStoreInput(incoming);
-    if (parsed.kind === 'product') {
-      void handleFetchPackages(parsed.productId);
-    } else {
-      setQueryInput(parsed.query);
+    const winWithLaunch = window as unknown as {
+      launchQueue?: {
+        setConsumer: (cb: (params: { targetURL?: string }) => void) => void;
+      };
+    };
+    if (winWithLaunch.launchQueue?.setConsumer) {
+      winWithLaunch.launchQueue.setConsumer((launchParams) => {
+        if (!launchParams?.targetURL) return;
+        try {
+          const parsedUrl = new URL(launchParams.targetURL);
+          if (parsedUrl.search) {
+            window.history.replaceState(null, '', window.location.pathname);
+            handleIncomingAppUrl(parsedUrl.search);
+          }
+        } catch {
+          // ignore malformed launch URL
+        }
+      });
     }
-  }, [handleFetchPackages]);
+  }, [handleIncomingAppUrl]);
 
   const executeLookup = useCallback(async () => {
     unlockAudio();
@@ -1802,10 +1848,14 @@ export default function App() {
             onOpenBookmarklet={() => setBookmarkletOpen(true)}
             onTestProtocolLink={(link) => {
               setActiveTab('finder');
-              setQueryInput(link);
               const parsed = parseStoreInput(link);
               if (parsed.kind === 'product') {
+                setQueryInput(parsed.productId);
                 void handleFetchPackages(parsed.productId);
+              } else {
+                setProductData(null);
+                setLookupStatus('idle');
+                setQueryInput(parsed.query);
               }
             }}
             onToast={addToast}

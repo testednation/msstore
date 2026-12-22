@@ -21,8 +21,10 @@ export default defineConfig(() => {
           theme_color: '#4453E0',
           background_color: '#F8FAFC',
           display: 'standalone',
+          display_override: ['window-controls-overlay', 'standalone'],
           start_url: '/',
           scope: '/',
+          categories: ['utilities', 'developer'],
           icons: [
             {
               src: '/pwa-192x192.png',
@@ -43,14 +45,43 @@ export default defineConfig(() => {
               purpose: 'maskable',
             },
           ],
+          launch_handler: {
+            client_mode: ['focus-existing', 'auto'],
+          },
           protocol_handlers: [
             {
               protocol: 'web+msstore',
               url: '/?link=%s',
             },
             {
-              protocol: 'ms-windows-store',
+              protocol: 'web+ms-windows-store',
               url: '/?link=%s',
+            },
+          ],
+          shortcuts: [
+            {
+              name: 'Find Store Package',
+              short_name: 'Finder',
+              url: '/',
+              icons: [{ src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png' }],
+            },
+            {
+              name: 'Transfer Queue',
+              short_name: 'Transfers',
+              url: '/?tab=transfers',
+              icons: [{ src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png' }],
+            },
+            {
+              name: 'Protocol Takeover Setup',
+              short_name: 'Protocol',
+              url: '/?tab=protocol',
+              icons: [{ src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png' }],
+            },
+            {
+              name: 'Offline Vault',
+              short_name: 'Offline',
+              url: '/?tab=offline',
+              icons: [{ src: '/pwa-192x192.png', sizes: '192x192', type: 'image/png' }],
             },
           ],
         },

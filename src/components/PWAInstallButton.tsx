@@ -21,7 +21,7 @@ export const PWAInstallButton: React.FC<{ onFallbackClick?: () => void }> = ({
         className="inline-flex items-center gap-2 rounded-lg bg-[#4453E0] px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#3846C9] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#4453E0] whitespace-nowrap shrink-0"
       >
         <Download className="size-3.5" />
-        Install App
+        Install PWA
       </button>
     );
   }

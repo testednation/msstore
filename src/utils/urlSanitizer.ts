@@ -204,7 +204,7 @@ export function buildProxyDownloadUrl(sanitizedUrl: string, fileName?: string): 
 const PRODUCT_ID_RE = /^(?:[0-9][A-Z0-9]{11,13}|XP[A-Z0-9]{12})$/i;
 const PRODUCT_ID_INLINE_RE = /\b((?:[0-9][A-Z0-9]{11,13}|XP[A-Z0-9]{12}))\b/i;
 const URL_HINT_RE = /^https?:\/\/|microsoft\.com/i;
-const STORE_PROTO_RE = /^(?:ms-(?:windows-)?store|web\+msstore):/i;
+const STORE_PROTO_RE = /^(?:web\+ms-(?:windows-)?store2?|web\+msstore|ms-(?:windows-)?store2?):/i;
 const SAAS_RE = /marketplace\.microsoft\.com\/(?:[a-z-]+\/)?product\/saas\//i;
 
 export type ParsedStoreInput =
